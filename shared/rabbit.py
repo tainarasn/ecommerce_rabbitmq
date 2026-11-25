@@ -1,5 +1,6 @@
 """Camada de integração com RabbitMQ: conexão, filas, exchange e publicação/consumo de eventos assinados."""
 
+import time
 import traceback
 from pathlib import Path
 
@@ -91,14 +92,22 @@ def consume_signed_events(channel, queue_name: str, keys_dir: Path, callback) ->
 
 
 # Configura um consumidor de eventos do e-commerce para uma fila e seus bindings específicos.
+# Se a conexão com o RabbitMQ cair (broker reiniciado, rede, hibernação), reconecta sozinho:
+# sem isso a thread consumidora morreria em silêncio e o serviço pararia de processar eventos.
+# A fila é durável, então as mensagens publicadas enquanto isso esperam na fila.
 def start_consumer(service_name: str, queue_name: str, bindings: list[tuple[str, str]], keys_dir: Path, handler):
-    connection, channel = connect()
-    declare_ecommerce_exchange(channel)
-    declare_queue(channel, queue_name)
+    while True:
+        try:
+            connection, channel = connect()
+            declare_ecommerce_exchange(channel)
+            declare_queue(channel, queue_name)
 
-    for exchange, routing_key in bindings:
-        bind_queue(channel, queue_name, exchange, routing_key)
+            for exchange, routing_key in bindings:
+                bind_queue(channel, queue_name, exchange, routing_key)
 
-    print(f" [*] {service_name} aguardando eventos na fila '{queue_name}'...")
-    consume_signed_events(channel, queue_name, keys_dir, handler)
-    channel.start_consuming()
+            print(f" [*] {service_name} aguardando eventos na fila '{queue_name}'...")
+            consume_signed_events(channel, queue_name, keys_dir, handler)
+            channel.start_consuming()
+        except pika.exceptions.AMQPConnectionError as erro:
+            print(f" [!] {service_name}: conexao com o RabbitMQ perdida ({type(erro).__name__}). Reconectando em 3s...")
+            time.sleep(3)

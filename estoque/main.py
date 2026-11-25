@@ -1,4 +1,4 @@
-"""Microsserviço de estoque: persiste os produtos em SQLite, expõe a consulta via REST e
+"""Microsserviço de estoque: persiste os produtos em SQLite, expõe a consulta via GraphQL e
 reserva/devolve itens ao consumir pedido.criado / pedido.excluido."""
 
 import sqlite3
@@ -8,7 +8,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from flask import Flask, jsonify, request
+import strawberry
+from flask import Flask
+from strawberry.flask.views import GraphQLView
 
 from shared.catalog import ESTOQUE_INICIAL, PRODUTOS
 from shared.config import ESTOQUE_PORT
@@ -155,40 +157,52 @@ def iniciar_consumidor():
     start_consumer("Microsservico Estoque", "estoque_queue", bindings, KEYS_DIR, handle_event)
 
 
-# ---------------------------------------------------------------- REST
+# ---------------------------------------------------------------- GraphQL
 
 
-# GET /produtos -> lista os produtos disponíveis (quantidade > 0).
-# Filtros via query string: ?categoria=A  e  ?todos=true (inclui os esgotados).
-@app.get("/produtos")
-def listar_produtos():
-    sql = "SELECT id, nome, categoria, preco, quantidade FROM produtos WHERE 1=1"
-    params: list = []
-    if request.args.get("todos", "false").lower() != "true":
-        sql += " AND quantidade > 0"
-    if request.args.get("categoria"):
-        sql += " AND categoria = ?"
-        params.append(request.args["categoria"].upper())
-
-    with conectar() as conn:
-        produtos = [dict(r) for r in conn.execute(sql + " ORDER BY id", params)]
-    return jsonify(produtos), 200
+# Tipo GraphQL que representa um produto do estoque.
+@strawberry.type(description="Produto persistido no estoque")
+class Produto:
+    id: int
+    nome: str
+    categoria: str
+    preco: float
+    quantidade: int
 
 
-# GET /produtos/<id> -> um produto específico ou 404.
-@app.get("/produtos/<int:produto_id>")
-def obter_produto(produto_id: int):
-    with conectar() as conn:
-        row = conn.execute("SELECT id, nome, categoria, preco, quantidade FROM produtos WHERE id = ?", (produto_id,)).fetchone()
-    if row is None:
-        return jsonify({"erro": "Produto nao encontrado"}), 404
-    return jsonify(dict(row)), 200
+@strawberry.type
+class Query:
+    # query { produtos(categoria: "A", todos: false) { id nome preco quantidade } }
+    @strawberry.field(description="Produtos disponíveis (quantidade > 0). todos=true inclui os esgotados.")
+    def produtos(self, categoria: str | None = None, todos: bool = False) -> list[Produto]:
+        sql = "SELECT id, nome, categoria, preco, quantidade FROM produtos WHERE 1=1"
+        params: list = []
+        if not todos:
+            sql += " AND quantidade > 0"
+        if categoria:
+            sql += " AND categoria = ?"
+            params.append(categoria.upper())
+        with conectar() as conn:
+            return [Produto(**dict(r)) for r in conn.execute(sql + " ORDER BY id", params)]
+
+    # query { produto(id: 1) { nome quantidade } }  -> null se não existir
+    @strawberry.field(description="Um produto pelo id, ou null se não existir.")
+    def produto(self, id: int) -> Produto | None:
+        with conectar() as conn:
+            row = conn.execute("SELECT id, nome, categoria, preco, quantidade FROM produtos WHERE id = ?", (id,)).fetchone()
+        return Produto(**dict(row)) if row else None
+
+
+schema = strawberry.Schema(query=Query)
+
+# Endpoint único /graphql (POST para as consultas; GET no navegador abre o GraphiQL).
+app.add_url_rule("/graphql", view_func=GraphQLView.as_view("graphql", schema=schema))
 
 
 def main():
     inicializar_banco()
     threading.Thread(target=iniciar_consumidor, daemon=True).start()
-    print(f" [*] API REST do Estoque em http://localhost:{ESTOQUE_PORT}/produtos")
+    print(f" [*] API GraphQL do Estoque em http://localhost:{ESTOQUE_PORT}/graphql")
     app.run(host="localhost", port=ESTOQUE_PORT, threaded=True)
 
 

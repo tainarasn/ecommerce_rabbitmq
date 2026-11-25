@@ -120,6 +120,10 @@ input[type="number"], input[type="email"] {
 
 .vazio { color: var(--muted); }
 
+.lista-promocoes { list-style: none; padding: 0; margin: 0; }
+.lista-promocoes li { display: flex; flex-direction: column; gap: 2px; padding: 8px 0; border-bottom: 1px solid var(--borda); font-size: .88rem; }
+.lista-promocoes li:first-child { animation: entra .25s ease; }
+
 .toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 10; max-width: calc(100vw - 32px); }
 .toast { background: #1d2433; color: #fff; padding: 12px 16px; border-radius: 10px; font-size: .9rem; box-shadow: 0 8px 24px rgba(0,0,0,.2); animation: entra .25s ease; }
 .toast.erro { background: var(--erro); }

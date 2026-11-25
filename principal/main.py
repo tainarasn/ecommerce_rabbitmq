@@ -1,123 +1,191 @@
-"""MS Principal / API Gateway: expõe a API REST consumida pelo frontend, mantém as conexões SSE
-para notificar o status dos pedidos em tempo real e traduz as ações do usuário em eventos no RabbitMQ."""
+"""MS Principal / API Gateway: expõe um único endpoint GraphQL (/graphql) para o frontend, com
+Queries, Mutations e Subscriptions (transporte WebSocket, protocolo graphql-transport-ws).
+Traduz as ações do usuário em eventos assinados no RabbitMQ e entrega em tempo real, pelas
+Subscriptions, as mudanças de estado dos pedidos e as promoções geradas."""
 
-import json
-import queue
+import asyncio
 import re
 import sys
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
+from typing import AsyncGenerator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import requests
-from flask import Flask, Response, jsonify, request
+import strawberry
+import uvicorn
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from strawberry.fastapi import GraphQLRouter
+from strawberry.subscriptions import GRAPHQL_TRANSPORT_WS_PROTOCOL
 
-from shared.config import CATEGORIAS, ESTOQUE_URL, GATEWAY_PORT, GATEWAY_URL
+from shared.config import GATEWAY_PORT, GATEWAY_URL
+from shared.estoque_client import EstoqueIndisponivel, consultar_produtos
 from shared.rabbit import ECOMMERCE_EXCHANGE, publish_once, publish_signed_event, start_consumer
 
 SERVICE = "principal"
 KEYS_DIR = Path(__file__).resolve().parent / "keys"
 PRIVATE_KEY = KEYS_DIR / f"{SERVICE}_private.pem"
 
+# Próximo número de pedido, gravado em arquivo: os pedidos ficam em memória, mas o número não
+# pode se repetir depois de reiniciar, porque o MS Estoque guarda as reservas por pedido_id.
+SEQUENCIA_PATH = Path(__file__).resolve().parent / "proximo_pedido.txt"
+
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # Status em que o cliente ainda pode cancelar o pedido (antes do pagamento ser aprovado).
 STATUS_CANCELAVEIS = {"Pedido criado", "Estoque confirmado", "Aguardando pagamento"}
 
-app = Flask(__name__)
-
-# Estado em memória dos pedidos.
+# Estado em memória dos pedidos (acessado pela thread do RabbitMQ e pelo event loop).
 pedidos: dict[int, dict] = {}
 lock = threading.Lock()
-proximo_id = 1
-
-# Conexões SSE abertas: cliente_id -> filas (uma por aba/conexão EventSource do cliente).
-assinantes: dict[str, list[queue.Queue]] = {}
-assinantes_lock = threading.Lock()
 
 
-# ---------------------------------------------------------------- CORS
-# O frontend roda em outra origem (porta 8080), então o navegador exige estes cabeçalhos.
-@app.after_request
-def cors(response):
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Expose-Headers"] = "Location"
-    return response
+def ler_proximo_id() -> int:
+    try:
+        return int(SEQUENCIA_PATH.read_text())
+    except (FileNotFoundError, ValueError):
+        return 1
 
 
-# ---------------------------------------------------------------- Representação (HATEOAS)
+proximo_id = ler_proximo_id()
+
+# Subscriptions abertas. Cada conexão tem sua asyncio.Queue; as filas só são usadas no event loop.
+assinantes_pedidos: dict[str, set[asyncio.Queue]] = {}     # cliente_id -> filas
+assinantes_promocoes: dict[str, set[asyncio.Queue]] = {}   # e-mail -> filas
+
+# Event loop do servidor; a thread do RabbitMQ usa para agendar entregas nas Subscriptions.
+loop: asyncio.AbstractEventLoop | None = None
 
 
-# Monta a representação do pedido com os links das ações disponíveis no estado atual.
-# O frontend só mostra "Cancelar"/"Pagar" se o link correspondente vier na resposta.
-def representar(pedido: dict) -> dict:
-    href = f"{GATEWAY_URL}/pedidos/{pedido['id']}"
-    links = {"self": {"href": href, "method": "GET"}}
-    if pedido["status"] in STATUS_CANCELAVEIS:
-        links["cancelar"] = {"href": href, "method": "DELETE"}
-    if pedido["status"] == "Aguardando pagamento" and pedido.get("pagamento_url"):
-        links["pagamento"] = {"href": pedido["pagamento_url"], "method": "GET"}
-    return {**pedido, "_links": links}
+# ---------------------------------------------------------------- Tipos GraphQL (schema)
 
 
-# ---------------------------------------------------------------- SSE
+@strawberry.enum(description="Categorias de produtos")
+class Categoria(Enum):
+    A = "A"
+    B = "B"
+    C = "C"
 
 
-# Envia uma notificação para todas as conexões SSE abertas do cliente.
-def notificar(cliente_id: str, evento: str, dados: dict) -> None:
-    with assinantes_lock:
-        filas = list(assinantes.get(cliente_id, []))
-    for fila in filas:
-        fila.put((evento, dados))
+@strawberry.type(description="Produto disponível, consultado no MS Estoque via GraphQL")
+class Produto:
+    id: int
+    nome: str
+    categoria: str
+    preco: float
+    quantidade: int
 
 
-# Formata uma mensagem no protocolo SSE: "event: <nome>\ndata: <json>\n\n".
-def formatar_sse(evento: str, dados: dict) -> str:
-    return f"event: {evento}\ndata: {json.dumps(dados, ensure_ascii=False)}\n\n"
+@strawberry.type
+class ItemPedido:
+    produto_id: int
+    nome: str
+    preco: float
+    quantidade: int
 
 
-# GET /eventos?cliente_id=X -> conexão SSE (text/event-stream) mantida aberta pelo servidor.
-@app.get("/eventos")
-def eventos():
-    cliente_id = request.args.get("cliente_id", "").strip()
-    if not cliente_id:
-        return jsonify({"erro": "Informe cliente_id na query string"}), 400
+@strawberry.type(description="Uma mudança de estado no histórico do pedido")
+class EventoPedido:
+    status: str
+    detalhe: str
+    em: str
 
-    fila: queue.Queue = queue.Queue()
-    with assinantes_lock:
-        assinantes.setdefault(cliente_id, []).append(fila)
-    print(f" [SSE] Cliente {cliente_id} conectado")
 
-    def stream():
-        try:
-            yield formatar_sse("conectado", {"cliente_id": cliente_id})
-            while True:
-                try:
-                    evento, dados = fila.get(timeout=15)
-                    yield formatar_sse(evento, dados)
-                except queue.Empty:
-                    # Comentário SSE: mantém a conexão viva e detecta clientes que fecharam a aba.
-                    yield ": keep-alive\n\n"
-        finally:
-            with assinantes_lock:
-                assinantes.get(cliente_id, []).remove(fila)
-            print(f" [SSE] Cliente {cliente_id} desconectado")
+@strawberry.type
+class Pedido:
+    id: int
+    cliente_id: str
+    itens: list[ItemPedido]
+    total: float
+    status: str
+    detalhe: str
+    pagamento_url: str | None
+    nota_fiscal: str | None
+    criado_em: str
+    historico: list[EventoPedido]
+    pode_cancelar: bool = strawberry.field(description="True enquanto o pedido ainda pode ser cancelado")
+    pode_pagar: bool = strawberry.field(description="True quando há link de pagamento pendente")
 
-    return Response(
-        stream(),
-        mimetype="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+
+@strawberry.type(description="Promoção gerada pelo MS Promoções")
+class Promocao:
+    promocao_id: str
+    produto_id: int
+    produto_nome: str
+    categoria: str
+    desconto_percentual: int
+    preco_original: float
+    preco_promocional: float
+    gerada_em: str
+
+
+@strawberry.type(description="Resultado de uma inscrição ou cancelamento de interesse")
+class Interesse:
+    email: str
+    categorias: list[Categoria]
+    status: str
+
+
+@strawberry.input
+class ItemPedidoInput:
+    produto_id: int
+    quantidade: int
+
+
+# Converte o dicionário interno do pedido no tipo GraphQL (chamar com o lock adquirido).
+def para_pedido(p: dict) -> Pedido:
+    return Pedido(
+        id=p["id"],
+        cliente_id=p["cliente_id"],
+        itens=[ItemPedido(**i) for i in p["itens"]],
+        total=p["total"],
+        status=p["status"],
+        detalhe=p["detalhe"],
+        pagamento_url=p["pagamento_url"],
+        nota_fiscal=p["nota_fiscal"],
+        criado_em=p["criado_em"],
+        historico=[EventoPedido(**h) for h in p["historico"]],
+        pode_cancelar=p["status"] in STATUS_CANCELAVEIS,
+        pode_pagar=p["status"] == "Aguardando pagamento" and bool(p["pagamento_url"]),
     )
+
+
+# ---------------------------------------------------------------- Entrega nas Subscriptions
+
+
+# Roda no event loop: coloca o valor na fila de cada Subscription aberta daquela chave.
+def _entregar(assinantes: dict[str, set[asyncio.Queue]], chave: str, valor) -> None:
+    for fila in list(assinantes.get(chave, ())):
+        fila.put_nowait(valor)
+
+
+# Pode ser chamada de qualquer thread (inclusive a do RabbitMQ): agenda a entrega no event loop.
+def notificar(assinantes: dict[str, set[asyncio.Queue]], chave: str, valor) -> None:
+    if loop is not None:
+        loop.call_soon_threadsafe(_entregar, assinantes, chave, valor)
+
+
+# Mantém uma Subscription aberta: registra a fila, devolve cada valor que chegar e remove ao fechar.
+async def escutar(assinantes: dict[str, set[asyncio.Queue]], chave: str, descricao: str) -> AsyncGenerator:
+    fila: asyncio.Queue = asyncio.Queue()
+    assinantes.setdefault(chave, set()).add(fila)
+    print(f" [WS] Subscription {descricao} aberta para {chave}")
+    try:
+        while True:
+            yield await fila.get()
+    finally:
+        assinantes[chave].discard(fila)
+        print(f" [WS] Subscription {descricao} encerrada para {chave}")
 
 
 # ---------------------------------------------------------------- Estado dos pedidos
 
 
-# Atualiza o status, registra no histórico e notifica o dono do pedido via SSE.
+# Atualiza o status, registra no histórico e notifica o dono do pedido pela Subscription.
 def atualizar_status(pedido_id: int, status: str, detalhe: str, **extras) -> None:
     with lock:
         pedido = pedidos.get(pedido_id)
@@ -127,19 +195,28 @@ def atualizar_status(pedido_id: int, status: str, detalhe: str, **extras) -> Non
         pedido["status"] = status
         pedido["detalhe"] = detalhe
         pedido["historico"].append({"status": status, "detalhe": detalhe, "em": datetime.now().isoformat(timespec="seconds")})
-        representacao = representar(pedido)
+        atualizado = para_pedido(pedido)
         cliente_id = pedido["cliente_id"]
-    notificar(cliente_id, "pedido", representacao)
+    notificar(assinantes_pedidos, cliente_id, atualizado)
 
 
 # ---------------------------------------------------------------- RabbitMQ (consumidor)
 
 
-# Trata os eventos de Estoque, Pagamento e Entrega e converte em notificações SSE.
+# Trata os eventos de Estoque, Pagamento, Entrega e Promoções.
 def handle_event(ch, method, properties, data):
     routing_key = method.routing_key
-    pedido_id = data.get("pedido_id")
 
+    if routing_key == "promocao.gerada":
+        # Filtra a entrega: só recebe quem está inscrito na categoria (lista vinda do MS Promoções).
+        promocao = Promocao(**{k: v for k, v in data.items() if k not in ("destinatarios", "origin")})
+        destinatarios = data.get("destinatarios", [])
+        print(f" [>] promocao.gerada: {promocao.produto_nome} (cat. {promocao.categoria}) -> {destinatarios}")
+        for email in destinatarios:
+            notificar(assinantes_promocoes, email, promocao)
+        return
+
+    pedido_id = data.get("pedido_id")
     with lock:
         pedido = pedidos.get(pedido_id)
         status_atual = pedido["status"] if pedido else None
@@ -199,200 +276,212 @@ def iniciar_consumidor():
         (ECOMMERCE_EXCHANGE, "pagamento.aprovado"),
         (ECOMMERCE_EXCHANGE, "pagamento.recusado"),
         (ECOMMERCE_EXCHANGE, "pedido.enviado"),
+        (ECOMMERCE_EXCHANGE, "promocao.gerada"),
     ]
     start_consumer("API Gateway (consumer)", "principal_queue", bindings, KEYS_DIR, handle_event)
 
 
-# ---------------------------------------------------------------- REST
+# ---------------------------------------------------------------- Validações
 
 
-# GET / -> ponto de entrada da API: o cliente só conhece este endereço e descobre o resto pelos links.
-@app.get("/")
-def raiz():
-    return jsonify(
-        {
-            "_links": {
-                "produtos": {"href": f"{GATEWAY_URL}/produtos", "method": "GET"},
-                "criar_pedido": {"href": f"{GATEWAY_URL}/pedidos", "method": "POST"},
-                "pedidos": {"href": f"{GATEWAY_URL}/pedidos{{?cliente_id}}", "method": "GET"},
-                "registrar_interesse": {"href": f"{GATEWAY_URL}/interesses", "method": "POST"},
-                "cancelar_interesse": {"href": f"{GATEWAY_URL}/interesses/{{email}}", "method": "DELETE"},
-                "eventos": {"href": f"{GATEWAY_URL}/eventos{{?cliente_id}}", "method": "GET"},
-            }
-        }
-    )
-
-
-# GET /produtos -> consulta o MS Estoque via REST e repassa a lista (aceita ?categoria=A).
-@app.get("/produtos")
-def listar_produtos():
-    try:
-        resposta = requests.get(f"{ESTOQUE_URL}/produtos", params=request.args, timeout=3)
-    except requests.RequestException:
-        return jsonify({"erro": "MS Estoque indisponivel"}), 503
-    return jsonify(resposta.json()), resposta.status_code
-
-
-# POST /pedidos -> cria o pedido e publica pedido.criado.
-# Corpo: {"cliente_id": "abc", "itens": [{"produto_id": 1, "quantidade": 2}]}
-@app.post("/pedidos")
-def criar_pedido():
-    global proximo_id
-
-    corpo = request.get_json(silent=True) or {}
-    cliente_id = str(corpo.get("cliente_id", "")).strip()
-    itens = corpo.get("itens")
-
-    if not cliente_id:
-        return jsonify({"erro": "cliente_id e obrigatorio"}), 400
-    if not isinstance(itens, list) or not itens:
-        return jsonify({"erro": "itens deve ser uma lista nao vazia"}), 400
-    for item in itens:
-        if not isinstance(item, dict) or not isinstance(item.get("produto_id"), int) or not isinstance(item.get("quantidade"), int):
-            return jsonify({"erro": "cada item precisa de produto_id e quantidade inteiros"}), 400
-        if item["quantidade"] <= 0:
-            return jsonify({"erro": "quantidade deve ser maior que zero"}), 400
-
-    # Consulta o catálogo no MS Estoque para validar os produtos e completar nome/preço.
-    try:
-        catalogo = {p["id"]: p for p in requests.get(f"{ESTOQUE_URL}/produtos", params={"todos": "true"}, timeout=3).json()}
-    except requests.RequestException:
-        return jsonify({"erro": "MS Estoque indisponivel"}), 503
-
-    itens_pedido = []
-    for item in itens:
-        produto = catalogo.get(item["produto_id"])
-        if produto is None:
-            return jsonify({"erro": f"produto {item['produto_id']} nao existe"}), 404
-        itens_pedido.append(
-            {"produto_id": produto["id"], "nome": produto["nome"], "preco": produto["preco"], "quantidade": item["quantidade"]}
-        )
-
-    agora = datetime.now().isoformat(timespec="seconds")
-    with lock:
-        pedido_id = proximo_id
-        proximo_id += 1
-        pedidos[pedido_id] = {
-            "id": pedido_id,
-            "cliente_id": cliente_id,
-            "itens": itens_pedido,
-            "total": round(sum(i["preco"] * i["quantidade"] for i in itens_pedido), 2),
-            "status": "Pedido criado",
-            "detalhe": "Aguardando confirmação do estoque",
-            "pagamento_url": None,
-            "nota_fiscal": None,
-            "criado_em": agora,
-            "historico": [{"status": "Pedido criado", "detalhe": "Aguardando confirmação do estoque", "em": agora}],
-        }
-        representacao = representar(pedidos[pedido_id])
-
-    publish_once(
-        "pedido.criado",
-        {
-            "pedido_id": pedido_id,
-            "cliente_id": cliente_id,
-            "itens": [{"produto_id": i["produto_id"], "quantidade": i["quantidade"]} for i in itens_pedido],
-        },
-        SERVICE,
-        PRIVATE_KEY,
-    )
-    print(f" [<] Pedido {pedido_id} criado pelo cliente {cliente_id}: publicado pedido.criado")
-
-    # 201 Created + Location com a URL do novo recurso.
-    return jsonify(representacao), 201, {"Location": representacao["_links"]["self"]["href"]}
-
-
-# GET /pedidos?cliente_id=X -> pedidos do cliente.
-@app.get("/pedidos")
-def listar_pedidos():
-    cliente_id = request.args.get("cliente_id")
-    with lock:
-        lista = [representar(p) for p in pedidos.values() if not cliente_id or p["cliente_id"] == cliente_id]
-    return jsonify(lista), 200
-
-
-# GET /pedidos/<id> -> um pedido ou 404.
-@app.get("/pedidos/<int:pedido_id>")
-def obter_pedido(pedido_id: int):
-    with lock:
-        pedido = pedidos.get(pedido_id)
-        if pedido is None:
-            return jsonify({"erro": "Pedido nao encontrado"}), 404
-        return jsonify(representar(pedido)), 200
-
-
-# DELETE /pedidos/<id> -> cancela o pedido e publica pedido.excluido.
-@app.delete("/pedidos/<int:pedido_id>")
-def cancelar_pedido(pedido_id: int):
-    with lock:
-        pedido = pedidos.get(pedido_id)
-        if pedido is None:
-            return jsonify({"erro": "Pedido nao encontrado"}), 404
-        status = pedido["status"]
-
-    # DELETE é idempotente: cancelar de novo um pedido já cancelado não muda nada.
-    if status == "Cancelado":
-        return "", 204
-    if status not in STATUS_CANCELAVEIS:
-        return jsonify({"erro": f"Pedido no status '{status}' nao pode ser cancelado"}), 409
-
-    publish_once("pedido.excluido", {"pedido_id": pedido_id, "motivo": "Cancelado pelo cliente"}, SERVICE, PRIVATE_KEY)
-    atualizar_status(pedido_id, "Cancelado", "Cancelado pelo cliente")
-    print(f" [<] Pedido {pedido_id} cancelado pelo cliente: publicado pedido.excluido")
-    return "", 204
-
-
-# Valida o e-mail e as categorias recebidas nas rotas de interesse.
-def validar_interesse(email: str, categorias) -> str | None:
+def validar_email(email: str) -> str:
+    email = email.strip().lower()
     if not EMAIL_RE.match(email):
-        return "e-mail invalido"
-    if not isinstance(categorias, list) or any(c not in CATEGORIAS for c in categorias):
-        return f"categorias deve ser uma lista com valores em {CATEGORIAS}"
-    return None
+        raise ValueError("e-mail invalido")
+    return email
 
 
-# POST /interesses -> registra interesse em promoções. Corpo: {"email": "...", "categorias": ["A", "B"]}
-# Responde 202 Accepted: o pedido foi aceito, mas quem grava o interesse é o MS Promoções (assíncrono).
-@app.post("/interesses")
-def registrar_interesse():
-    corpo = request.get_json(silent=True) or {}
-    email = str(corpo.get("email", "")).strip().lower()
-    categorias = corpo.get("categorias")
-
-    erro = validar_interesse(email, categorias)
-    if erro or not categorias:
-        return jsonify({"erro": erro or "escolha ao menos uma categoria"}), 400
-
-    publish_once("interesse.promocao", {"acao": "inscrever", "email": email, "categorias": categorias}, SERVICE, PRIVATE_KEY)
-    print(f" [<] Interesse registrado: {email} -> {categorias}")
-    return jsonify({"email": email, "categorias": categorias, "status": "inscricao enviada"}), 202
+# ---------------------------------------------------------------- Resolvers: Query
 
 
-# DELETE /interesses/<email> -> cancela o interesse em todas as categorias.
-@app.delete("/interesses/<email>")
-def cancelar_interesse(email: str):
-    return _cancelar(email.strip().lower(), [])
+@strawberry.type
+class Query:
+    # query { produtos(categoria: "A") { id nome preco quantidade } }
+    @strawberry.field(description="Produtos disponíveis em estoque (consulta o MS Estoque via GraphQL)")
+    async def produtos(self, categoria: str | None = None) -> list[Produto]:
+        try:
+            lista = await asyncio.to_thread(consultar_produtos, categoria)
+        except EstoqueIndisponivel as erro:
+            raise Exception(str(erro)) from erro
+        return [Produto(**p) for p in lista]
+
+    @strawberry.field(description="Pedidos de um cliente")
+    def pedidos(self, cliente_id: str) -> list[Pedido]:
+        with lock:
+            return [para_pedido(p) for p in pedidos.values() if p["cliente_id"] == cliente_id]
+
+    @strawberry.field(description="Um pedido pelo id, ou null se não existir")
+    def pedido(self, id: int) -> Pedido | None:
+        with lock:
+            return para_pedido(pedidos[id]) if id in pedidos else None
 
 
-# DELETE /interesses/<email>/categorias/<categoria> -> cancela o interesse em uma categoria.
-@app.delete("/interesses/<email>/categorias/<categoria>")
-def cancelar_interesse_categoria(email: str, categoria: str):
-    return _cancelar(email.strip().lower(), [categoria.upper()])
+# ---------------------------------------------------------------- Resolvers: Mutation
 
 
-def _cancelar(email: str, categorias: list[str]):
-    erro = validar_interesse(email, categorias)
-    if erro:
-        return jsonify({"erro": erro}), 400
-    publish_once("interesse.promocao", {"acao": "cancelar", "email": email, "categorias": categorias}, SERVICE, PRIVATE_KEY)
-    print(f" [<] Interesse cancelado: {email} -> {categorias or 'todas'}")
-    return jsonify({"email": email, "categorias": categorias or CATEGORIAS, "status": "cancelamento enviado"}), 202
+@strawberry.type
+class Mutation:
+    # mutation { criarPedido(clienteId: "abc", itens: [{produtoId: 1, quantidade: 2}]) { id status } }
+    @strawberry.mutation(description="Cria o pedido e publica pedido.criado no RabbitMQ")
+    async def criar_pedido(self, cliente_id: str, itens: list[ItemPedidoInput]) -> Pedido:
+        global proximo_id
+
+        cliente_id = cliente_id.strip()
+        if not cliente_id:
+            raise ValueError("clienteId e obrigatorio")
+        if not itens:
+            raise ValueError("itens deve ter ao menos um produto")
+        if any(i.quantidade <= 0 for i in itens):
+            raise ValueError("quantidade deve ser maior que zero")
+
+        # Consulta o catálogo no MS Estoque (GraphQL) para validar os produtos e completar nome/preço.
+        try:
+            catalogo = {p["id"]: p for p in await asyncio.to_thread(consultar_produtos, None, True)}
+        except EstoqueIndisponivel as erro:
+            raise Exception(str(erro)) from erro
+
+        itens_pedido = []
+        for item in itens:
+            produto = catalogo.get(item.produto_id)
+            if produto is None:
+                raise ValueError(f"produto {item.produto_id} nao existe")
+            itens_pedido.append(
+                {"produto_id": produto["id"], "nome": produto["nome"], "preco": produto["preco"], "quantidade": item.quantidade}
+            )
+
+        agora = datetime.now().isoformat(timespec="seconds")
+        with lock:
+            pedido_id = proximo_id
+            proximo_id += 1
+            SEQUENCIA_PATH.write_text(str(proximo_id))
+            pedidos[pedido_id] = {
+                "id": pedido_id,
+                "cliente_id": cliente_id,
+                "itens": itens_pedido,
+                "total": round(sum(i["preco"] * i["quantidade"] for i in itens_pedido), 2),
+                "status": "Pedido criado",
+                "detalhe": "Aguardando confirmação do estoque",
+                "pagamento_url": None,
+                "nota_fiscal": None,
+                "criado_em": agora,
+                "historico": [{"status": "Pedido criado", "detalhe": "Aguardando confirmação do estoque", "em": agora}],
+            }
+            criado = para_pedido(pedidos[pedido_id])
+
+        await asyncio.to_thread(
+            publish_once,
+            "pedido.criado",
+            {
+                "pedido_id": pedido_id,
+                "cliente_id": cliente_id,
+                "itens": [{"produto_id": i["produto_id"], "quantidade": i["quantidade"]} for i in itens_pedido],
+            },
+            SERVICE,
+            PRIVATE_KEY,
+        )
+        print(f" [<] Pedido {pedido_id} criado pelo cliente {cliente_id}: publicado pedido.criado")
+        return criado
+
+    @strawberry.mutation(description="Cancela o pedido e publica pedido.excluido")
+    async def cancelar_pedido(self, id: int) -> Pedido:
+        with lock:
+            pedido = pedidos.get(id)
+            if pedido is None:
+                raise ValueError("Pedido nao encontrado")
+            status = pedido["status"]
+            # Idempotente: cancelar de novo um pedido já cancelado não muda nada.
+            if status == "Cancelado":
+                return para_pedido(pedido)
+        if status not in STATUS_CANCELAVEIS:
+            raise ValueError(f"Pedido no status '{status}' nao pode ser cancelado")
+
+        await asyncio.to_thread(publish_once, "pedido.excluido", {"pedido_id": id, "motivo": "Cancelado pelo cliente"}, SERVICE, PRIVATE_KEY)
+        atualizar_status(id, "Cancelado", "Cancelado pelo cliente")
+        print(f" [<] Pedido {id} cancelado pelo cliente: publicado pedido.excluido")
+        with lock:
+            return para_pedido(pedidos[id])
+
+    # mutation { registrarInteresse(email: "a@b.com", categorias: [A, B]) { status } }
+    @strawberry.mutation(description="Registra interesse em promoções e publica interesse.promocao")
+    async def registrar_interesse(self, email: str, categorias: list[Categoria]) -> Interesse:
+        email = validar_email(email)
+        if not categorias:
+            raise ValueError("escolha ao menos uma categoria")
+        valores = [c.value for c in categorias]
+        await asyncio.to_thread(publish_once, "interesse.promocao", {"acao": "inscrever", "email": email, "categorias": valores}, SERVICE, PRIVATE_KEY)
+        print(f" [<] Interesse registrado: {email} -> {valores}")
+        return Interesse(email=email, categorias=categorias, status="inscricao enviada")
+
+    # Sem categorias (ou lista vazia) cancela o interesse em todas.
+    @strawberry.mutation(description="Cancela o interesse em promoções (todas as categorias se nenhuma for informada)")
+    async def cancelar_interesse(self, email: str, categorias: list[Categoria] | None = None) -> Interesse:
+        email = validar_email(email)
+        valores = [c.value for c in categorias or []]
+        await asyncio.to_thread(publish_once, "interesse.promocao", {"acao": "cancelar", "email": email, "categorias": valores}, SERVICE, PRIVATE_KEY)
+        print(f" [<] Interesse cancelado: {email} -> {valores or 'todas'}")
+        return Interesse(email=email, categorias=categorias or list(Categoria), status="cancelamento enviado")
+
+
+# ---------------------------------------------------------------- Resolvers: Subscription
+
+
+@strawberry.type
+class Subscription:
+    # subscription { pedidoAtualizado(clienteId: "abc") { id status detalhe } }
+    @strawberry.subscription(description="Cada mudança de estado dos pedidos do cliente, em tempo real")
+    async def pedido_atualizado(self, cliente_id: str) -> AsyncGenerator[Pedido, None]:
+        async for pedido in escutar(assinantes_pedidos, cliente_id, "pedidoAtualizado"):
+            yield pedido
+
+    # subscription { novaPromocao(email: "a@b.com") { produtoNome precoPromocional } }
+    @strawberry.subscription(description="Promoções geradas nas categorias em que o e-mail está inscrito")
+    async def nova_promocao(self, email: str) -> AsyncGenerator[Promocao, None]:
+        async for promocao in escutar(assinantes_promocoes, validar_email(email), "novaPromocao"):
+            yield promocao
+
+
+# Erros de validação (ex.: produto inexistente) vão para o cliente no campo "errors";
+# no log do Gateway basta uma linha, sem o traceback completo.
+class SchemaGateway(strawberry.Schema):
+    def process_errors(self, errors, execution_context=None) -> None:
+        for erro in errors:
+            print(f" [GraphQL] erro devolvido ao cliente: {erro.message}")
+
+
+schema = SchemaGateway(query=Query, mutation=Mutation, subscription=Subscription)
+
+
+# ---------------------------------------------------------------- Servidor
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global loop
+    loop = asyncio.get_running_loop()
+    threading.Thread(target=iniciar_consumidor, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="API Gateway GraphQL", lifespan=lifespan)
+
+# O frontend roda em outra origem (porta 8080). O navegador exige CORS no POST /graphql, e o
+# Strawberry recusa WebSocket de outra origem (proteção contra cross-site WebSocket hijacking),
+# então as duas regras liberam só a origem do frontend.
+ORIGENS_FRONTEND = ["http://localhost:8080", "http://127.0.0.1:8080"]
+
+app.add_middleware(CORSMiddleware, allow_origins=ORIGENS_FRONTEND, allow_methods=["*"], allow_headers=["*"])
+
+# Endpoint único: POST /graphql (Query e Mutation) e WebSocket /graphql (Subscription).
+# No navegador, GET /graphql abre o GraphiQL para testar as operações.
+app.include_router(
+    GraphQLRouter(schema, subscription_protocols=[GRAPHQL_TRANSPORT_WS_PROTOCOL], allowed_origins=ORIGENS_FRONTEND),
+    prefix="/graphql",
+)
 
 
 def main():
-    threading.Thread(target=iniciar_consumidor, daemon=True).start()
-    print(f" [*] API Gateway em {GATEWAY_URL}")
-    app.run(host="localhost", port=GATEWAY_PORT, threaded=True)
+    print(f" [*] API Gateway GraphQL em {GATEWAY_URL}/graphql")
+    uvicorn.run(app, host="localhost", port=GATEWAY_PORT, log_level="warning")
 
 
 if __name__ == "__main__":

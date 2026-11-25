@@ -11,7 +11,7 @@
     <div class="marca">Loja<span>SD</span></div>
     <div class="topo-info">
       <span class="cliente">Cliente <b id="cliente-id">—</b></span>
-      <span id="sse-status" class="sse off" title="Conexão SSE com o API Gateway">SSE desconectado</span>
+      <span id="conexao-status" class="sse off" title="WebSocket das GraphQL Subscriptions com o API Gateway">Subscriptions desconectadas</span>
     </div>
   </header>
 
@@ -41,8 +41,8 @@
       </div>
 
       <div class="painel">
-        <h3>Promoções por e-mail</h3>
-        <p class="ajuda">Escolha as categorias e receba ofertas no seu e-mail.</p>
+        <h3>Promoções</h3>
+        <p class="ajuda">Escolha as categorias e receba as ofertas em tempo real.</p>
         <form id="form-interesse">
           <input id="email" type="email" placeholder="seu@email.com" required>
           <div class="checks">
@@ -56,6 +56,11 @@
           </div>
           <p class="ajuda">“Cancelar” remove as categorias marcadas (ou todas, se nenhuma estiver marcada).</p>
         </form>
+      </div>
+
+      <div class="painel">
+        <h3>Promoções recebidas</h3>
+        <div id="promocoes-recebidas"></div>
       </div>
     </aside>
   </main>

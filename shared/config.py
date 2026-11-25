@@ -27,20 +27,13 @@ ESTOQUE_PORT = 5001
 PAGAMENTO_PORT = 5002
 MOCK_PAGAMENTO_PORT = 5003
 
-# URLs usadas na comunicação REST entre os serviços.
+# URLs usadas na comunicação HTTP entre os serviços (GraphQL com o Estoque, REST/Webhook com o Mock).
 GATEWAY_URL = os.getenv("GATEWAY_URL", f"http://localhost:{GATEWAY_PORT}")
 ESTOQUE_URL = os.getenv("ESTOQUE_URL", f"http://localhost:{ESTOQUE_PORT}")
 PAGAMENTO_URL = os.getenv("PAGAMENTO_URL", f"http://localhost:{PAGAMENTO_PORT}")
 MOCK_PAGAMENTO_URL = os.getenv("MOCK_PAGAMENTO_URL", f"http://localhost:{MOCK_PAGAMENTO_PORT}")
 
-# API externa de e-mail (Resend). Sem chave, os e-mails são apenas exibidos no log.
-RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
-RESEND_FROM = os.getenv("RESEND_FROM", "E-commerce SD <onboarding@resend.dev>")
-
 # Intervalo (segundos) entre as promoções geradas pelo MS Promoções.
-PROMOCAO_INTERVALO = int(os.getenv("PROMOCAO_INTERVALO", "120"))
-
-# Máximo de e-mails por pessoa enquanto o MS Promoções estiver rodando (protege a cota da Resend).
-MAX_EMAILS_POR_PESSOA = int(os.getenv("MAX_EMAILS_POR_PESSOA", "5"))
+PROMOCAO_INTERVALO = int(os.getenv("PROMOCAO_INTERVALO", "30"))
 
 CATEGORIAS = ["A", "B", "C"]

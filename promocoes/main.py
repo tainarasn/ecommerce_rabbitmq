@@ -1,31 +1,29 @@
 """Microsserviço de promoções: consome interesse.promocao para manter os inscritos (SQLite),
-gera promoções periodicamente e envia por e-mail (API externa Resend) aos interessados na categoria."""
+gera promoções periodicamente e publica promocao.gerada no RabbitMQ. O MS Principal consome
+esse evento e entrega a promoção aos interessados via GraphQL Subscription."""
 
 import random
 import sqlite3
 import sys
 import threading
 import time
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import requests
-
 from shared.catalog import PRODUTOS
-from shared.config import CATEGORIAS, ESTOQUE_URL, MAX_EMAILS_POR_PESSOA, PROMOCAO_INTERVALO, RESEND_API_KEY, RESEND_FROM
-from shared.rabbit import ECOMMERCE_EXCHANGE, start_consumer
+from shared.config import PROMOCAO_INTERVALO
+from shared.estoque_client import EstoqueIndisponivel, consultar_produtos
+from shared.rabbit import ECOMMERCE_EXCHANGE, publish_once, start_consumer
 
 SERVICE = "promocoes"
 KEYS_DIR = Path(__file__).resolve().parent / "keys"
+PRIVATE_KEY = KEYS_DIR / f"{SERVICE}_private.pem"
 DB_PATH = Path(__file__).resolve().parent / "promocoes.db"
 
-RESEND_URL = "https://api.resend.com/emails"
 DESCONTOS = [10, 15, 20, 25, 30]
-
-# E-mails já enviados para cada pessoa desde que o serviço subiu (zera ao reiniciar).
-emails_enviados: dict[str, int] = {}
-emails_lock = threading.Lock()
 
 
 def conectar() -> sqlite3.Connection:
@@ -43,44 +41,7 @@ def inicializar_banco() -> None:
         )
 
 
-# ---------------------------------------------------------------- E-mail (API externa)
-
-
-# Reserva uma vaga no limite de e-mails da pessoa; devolve False se ela já atingiu o máximo.
-def reservar_envio(destinatario: str) -> bool:
-    with emails_lock:
-        enviados = emails_enviados.get(destinatario, 0)
-        if enviados >= MAX_EMAILS_POR_PESSOA:
-            return False
-        emails_enviados[destinatario] = enviados + 1
-        return True
-
-
-# Envia o e-mail pela API REST da Resend. Sem RESEND_API_KEY, apenas mostra no log.
-def enviar_email(destinatario: str, assunto: str, html: str) -> None:
-    if not reservar_envio(destinatario):
-        print(f" [e-mail] Limite de {MAX_EMAILS_POR_PESSOA} e-mails atingido para {destinatario}. Nao enviado: {assunto}")
-        return
-    if not RESEND_API_KEY:
-        print(f" [e-mail simulado] Para: {destinatario} | Assunto: {assunto}")
-        return
-    try:
-        resposta = requests.post(
-            RESEND_URL,
-            headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
-            json={"from": RESEND_FROM, "to": [destinatario], "subject": assunto, "html": html},
-            timeout=10,
-        )
-    except requests.RequestException as erro:
-        print(f" [e-mail] Falha ao chamar a Resend: {erro}")
-        return
-    if resposta.ok:
-        print(f" [e-mail] Enviado para {destinatario}: {assunto} (id {resposta.json().get('id')})")
-    else:
-        print(f" [e-mail] Resend respondeu {resposta.status_code} para {destinatario}: {resposta.text}")
-
-
-# ---------------------------------------------------------------- RabbitMQ
+# ---------------------------------------------------------------- RabbitMQ (consumo)
 
 
 # interesse.promocao: {"acao": "inscrever"|"cancelar", "email": "...", "categorias": [...]}
@@ -99,14 +60,6 @@ def handle_event(ch, method, properties, data):
             else:
                 conn.execute("DELETE FROM interesses WHERE email = ?", (email,))
             print(f" [x] {email} cancelou interesse em {categorias or 'todas as categorias'}")
-            return
-
-    if acao == "inscrever":
-        enviar_email(
-            email,
-            "Inscrição confirmada nas promoções",
-            f"<p>Você vai receber promoções das categorias <b>{', '.join(categorias)}</b>.</p>",
-        )
 
 
 def iniciar_consumidor():
@@ -117,11 +70,11 @@ def iniciar_consumidor():
 # ---------------------------------------------------------------- Geração de promoções
 
 
-# Busca os produtos disponíveis no MS Estoque (REST); se estiver fora do ar, usa o catálogo base.
+# Busca os produtos disponíveis no MS Estoque (GraphQL); se estiver fora do ar, usa o catálogo base.
 def produtos_disponiveis() -> list[dict]:
     try:
-        return requests.get(f"{ESTOQUE_URL}/produtos", timeout=3).json()
-    except requests.RequestException:
+        return consultar_produtos()
+    except EstoqueIndisponivel:
         return [{"id": pid, **info} for pid, info in PRODUTOS.items()]
 
 
@@ -130,8 +83,9 @@ def interessados(categoria: str) -> list[str]:
         return [r[0] for r in conn.execute("SELECT email FROM interesses WHERE categoria = ?", (categoria,))]
 
 
-# Sorteia uma categoria que tenha inscritos, cria a promoção e notifica cada interessado.
-def gerar_e_notificar() -> None:
+# Sorteia uma categoria que tenha inscritos, cria a promoção e publica promocao.gerada
+# com a lista de e-mails interessados (o Gateway usa essa lista para filtrar a entrega).
+def gerar_e_publicar() -> None:
     with conectar() as conn:
         com_inscritos = [r[0] for r in conn.execute("SELECT DISTINCT categoria FROM interesses")]
     if not com_inscritos:
@@ -146,30 +100,34 @@ def gerar_e_notificar() -> None:
 
     produto = random.choice(produtos)
     desconto = random.choice(DESCONTOS)
-    preco_promocional = round(produto["preco"] * (1 - desconto / 100), 2)
-    emails = interessados(categoria)
-    print(f" [x] Promocao: {produto['nome']} (cat. {categoria}) {desconto}% OFF -> {len(emails)} inscrito(s)")
+    destinatarios = interessados(categoria)
+    promocao = {
+        "promocao_id": uuid.uuid4().hex[:8],
+        "produto_id": produto["id"],
+        "produto_nome": produto["nome"],
+        "categoria": categoria,
+        "desconto_percentual": desconto,
+        "preco_original": produto["preco"],
+        "preco_promocional": round(produto["preco"] * (1 - desconto / 100), 2),
+        "gerada_em": datetime.now().isoformat(timespec="seconds"),
+        "destinatarios": destinatarios,
+    }
 
-    assunto = f"{desconto}% OFF em {produto['nome']}!"
-    html = (
-        f"<h2>Promoção na categoria {categoria}</h2>"
-        f"<p><b>{produto['nome']}</b> de <s>R$ {produto['preco']:.2f}</s> por "
-        f"<b>R$ {preco_promocional:.2f}</b> ({desconto}% OFF).</p>"
+    publish_once("promocao.gerada", promocao, SERVICE, PRIVATE_KEY)
+    print(
+        f" [x] promocao.gerada: {produto['nome']} (cat. {categoria}) {desconto}% OFF "
+        f"-> {len(destinatarios)} inscrito(s)"
     )
-    for email in emails:
-        enviar_email(email, assunto, html)
 
 
 def main():
     inicializar_banco()
     threading.Thread(target=iniciar_consumidor, daemon=True).start()
-    modo = "Resend" if RESEND_API_KEY else "simulado (defina RESEND_API_KEY no .env)"
-    print(f" [*] Gerando promocoes a cada {PROMOCAO_INTERVALO}s. Envio de e-mail: {modo}")
-    print(f" [*] Limite: {MAX_EMAILS_POR_PESSOA} e-mails por pessoa enquanto o servico estiver rodando")
+    print(f" [*] Gerando promocoes a cada {PROMOCAO_INTERVALO}s e publicando promocao.gerada no RabbitMQ")
     try:
         while True:
             time.sleep(PROMOCAO_INTERVALO)
-            gerar_e_notificar()
+            gerar_e_publicar()
     except KeyboardInterrupt:
         print("\n [*] Microsservico Promocoes encerrado.")
 

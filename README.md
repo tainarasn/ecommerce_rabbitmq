@@ -1,16 +1,21 @@
-# Trabalho 2 - E-commerce com Microsserviços, RabbitMQ, REST e SSE
+# Trabalho 5 - E-commerce com Microsserviços, RabbitMQ e GraphQL
 
 Estudantes: Tainara Novaes e João Pedro Castilho
 
-Evolução do Trab1: o backend continua event-driven via RabbitMQ (com assinatura digital RSA em todas as mensagens), e agora ganha um **frontend web** (HTML + JavaScript), um **API Gateway REST** com notificações em tempo real via **SSE**, um **Mock de Pagamento** externo que responde por **Webhook** e envio de promoções por **e-mail (API Resend)**.
+Evolução do Trab2: a comunicação **síncrona e em tempo real** passa a ser feita com **GraphQL**.
+- O frontend conversa com o API Gateway por um **único endpoint `/graphql`**, usando **Queries**, **Mutations** e **Subscriptions** (pedidos e promoções em tempo real, por WebSocket).
+- O Gateway consulta o MS Estoque também por **GraphQL**.
+- O MS Promoções não envia mais e-mail: ele publica `promocao.gerada` no RabbitMQ, e o Gateway entrega a promoção pela Subscription a quem está inscrito na categoria.
+
+Continuam iguais o **RabbitMQ** (com assinatura digital RSA em todas as mensagens) e a comunicação **REST/Webhook** com o Mock de Pagamento.
 
 ## Arquitetura
 
 ```
  Frontend (HTML/JS, :8080)
-   │  REST (fetch)          ▲ SSE (EventSource)
-   ▼                        │
- MS Principal / API Gateway (:5000) ──REST──► MS Estoque (:5001, SQLite)
+   │ POST /graphql (Query, Mutation)     ▲ WebSocket /graphql (Subscription)
+   ▼                                     │ pedidoAtualizado, novaPromocao
+ MS Principal / API Gateway GraphQL (:5000) ──GraphQL──► MS Estoque (:5001, /graphql, SQLite)
    │  publica / consome eventos assinados
    ▼
  RabbitMQ  (exchange Direct "eCommerce")
@@ -19,18 +24,18 @@ Evolução do Trab1: o backend continua event-driven via RabbitMQ (com assinatur
    │        ▲                              │ usuário clica Aprovar/Recusar
    │        └────────── Webhook (POST) ────┘
    ├── MS Entrega     ── nota fiscal + envio
-   └── MS Promoções   ── inscritos (SQLite) ──REST──► API Resend (e-mail)
+   └── MS Promoções   ── inscritos (SQLite) ── publica promocao.gerada
 ```
 
 | Processo | Pasta | Porta | Comunicação |
 | --- | --- | --- | --- |
-| Frontend | `frontend/` | 8080 | REST + SSE com o Gateway |
-| MS Principal (API Gateway) | `principal/` | 5000 | REST, SSE, RabbitMQ |
-| MS Estoque | `estoque/` | 5001 | REST (consulta de produtos), RabbitMQ, SQLite |
+| Frontend | `frontend/` | 8080 | GraphQL (HTTP + WebSocket) com o Gateway |
+| MS Principal (API Gateway) | `principal/` | 5000 | **GraphQL** (FastAPI + Strawberry), cliente GraphQL do Estoque, RabbitMQ |
+| MS Estoque | `estoque/` | 5001 | **GraphQL** (Query `produtos`), RabbitMQ, SQLite |
 | MS Pagamento | `pagamento/` | 5002 | Webhook (REST), RabbitMQ, chama o Mock |
 | MS Entrega | `entrega/` | — | RabbitMQ |
-| MS Promoções | `promocoes/` | — | RabbitMQ, SQLite, API externa de e-mail |
-| Mock de Pagamento | `mock_pagamento/` | 5003 | Só HTTP (sistema externo, sem RabbitMQ) |
+| MS Promoções | `promocoes/` | — | RabbitMQ, SQLite, cliente GraphQL do Estoque |
+| Mock de Pagamento | `mock_pagamento/` | 5003 | Só HTTP/REST (sistema externo, sem RabbitMQ) |
 
 ## Pré-requisitos
 
@@ -42,16 +47,13 @@ Evolução do Trab1: o backend continua event-driven via RabbitMQ (com assinatur
 ```powershell
 pip install -r requirements.txt
 python scripts/generate_keys.py
-copy .env.example .env      # e preencha RESEND_API_KEY (opcional)
 ```
 
-Sem `RESEND_API_KEY`, o MS Promoções só **mostra no log** o e-mail que seria enviado. Com a chave, envia de verdade pela Resend. Sem domínio verificado, o remetente `onboarding@resend.dev` só entrega no e-mail do dono da conta Resend: usem esse e-mail na demonstração.
-
-O MS Promoções gera uma promoção a cada **2 minutos** (`PROMOCAO_INTERVALO=120`) e envia **no máximo 5 e-mails por pessoa** enquanto estiver rodando (`MAX_EMAILS_POR_PESSOA=5`). A contagem zera quando o serviço é reiniciado. O limite existe para não estourar a cota diária gratuita da Resend: passando dela, a API responde `429 daily_quota_exceeded`.
+O `.env` é opcional. Ele só serve para mudar `PROMOCAO_INTERVALO`, o intervalo em segundos entre promoções (padrão: 30).
 
 ## Execução
 
-Tudo de uma vez (abre uma janela por processo):
+Tudo de uma vez (abre uma janela por processo; se algo já estiver rodando, avisa e não sobe nada):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\start_all.ps1
@@ -71,50 +73,81 @@ python -m http.server 8080 --directory frontend   # só serve os arquivos estát
 
 Depois abra **http://localhost:8080**.
 
+**GraphiQL:** abrindo **http://localhost:5000/graphql** (Gateway) ou **http://localhost:5001/graphql** (Estoque) no navegador, aparece uma IDE para escrever e rodar Queries, Mutations e Subscriptions, com o schema documentado. É útil para mostrar na defesa.
+
 Teste automático do fluxo completo (com tudo rodando):
 
 ```powershell
 python scripts/test_flow.py
 ```
 
-Para voltar o estoque ao inicial, pare o MS Estoque e apague `estoque/estoque.db`.
+Para voltar ao estado inicial, pare tudo e apague `estoque/estoque.db`, `promocoes/promocoes.db` e `principal/proximo_pedido.txt` (os três juntos).
+
+## API GraphQL do Gateway (`http://localhost:5000/graphql`)
+
+### Queries
+| Operação | O que faz |
+| --- | --- |
+| `produtos(categoria: String)` | Produtos disponíveis em estoque (o Gateway consulta o MS Estoque via GraphQL) |
+| `pedidos(clienteId: String!)` | Pedidos do cliente |
+| `pedido(id: Int!)` | Um pedido, ou `null` |
+
+### Mutations
+| Operação | O que faz | Evento publicado |
+| --- | --- | --- |
+| `criarPedido(clienteId, itens: [{produtoId, quantidade}])` | Cria o pedido | `pedido.criado` |
+| `cancelarPedido(id)` | Cancela o pedido (antes de pagar) | `pedido.excluido` |
+| `registrarInteresse(email, categorias: [A, B])` | Inscreve em promoções por categoria | `interesse.promocao` (acao `inscrever`) |
+| `cancelarInteresse(email, categorias)` | Cancela as categorias informadas (ou todas, sem `categorias`) | `interesse.promocao` (acao `cancelar`) |
+
+### Subscriptions (WebSocket, protocolo `graphql-transport-ws`)
+| Operação | O que entrega |
+| --- | --- |
+| `pedidoAtualizado(clienteId)` | Cada mudança de estado dos pedidos do cliente: Estoque confirmado, Aguardando pagamento (com o link), Pagamento aprovado/recusado, Enviado, Estoque indisponível, Cancelado |
+| `novaPromocao(email)` | Promoções geradas **só nas categorias em que o e-mail está inscrito** |
+
+Exemplos para colar no GraphiQL:
+
+```graphql
+query {
+  produtos(categoria: "A") { id nome preco quantidade }
+}
+
+mutation {
+  criarPedido(clienteId: "demo", itens: [{produtoId: 2, quantidade: 1}]) {
+    id status total
+  }
+}
+
+subscription {
+  pedidoAtualizado(clienteId: "demo") { id status detalhe pagamentoUrl }
+}
+```
+
+### MS Estoque (`http://localhost:5001/graphql`)
+`produtos(categoria: String, todos: Boolean = false)` e `produto(id: Int!)`. O Gateway e o MS Promoções consomem essa Query pelo cliente em `shared/estoque_client.py`.
+
+### Continuam REST
+- MS Pagamento (`:5002`): `POST /webhook/pagamento` com `{"cobranca_id", "pedido_id", "status": "APROVADO"|"RECUSADO"}`.
+- Mock de Pagamento (`:5003`): `POST /cobrancas` (201 + `checkout_url`), `GET /cobrancas/{id}`, `GET /checkout/{id}` (página com os botões).
 
 ## Fluxo de um pedido
 
-1. Frontend → `POST /pedidos` → Gateway responde **201 Created** e publica `pedido.criado`.
-2. **Estoque** reserva os itens no SQLite → `pedido.estoque_ok` (com `valor_total`) ou `estoque.indisponivel`.
-3. **Pagamento** consome `pedido.estoque_ok`, chama `POST /cobrancas` no Mock passando a sua `webhook_url`, recebe a `checkout_url` e publica `pagamento.link_gerado`.
-4. Gateway envia via **SSE** o pedido com o link `pagamento`. O frontend leva para o checkout a aba que abriu ao clicar em "Finalizar pedido" (o botão "Pagar" também fica disponível).
-5. No Mock, o usuário clica em **Pagamento Aprovado/Recusado** → o Mock faz `POST /webhook/pagamento` no MS Pagamento → `pagamento.aprovado` ou `pagamento.recusado`.
-6. **Entrega** consome `pagamento.aprovado`, simula nota fiscal + despacho → `pedido.enviado`.
-7. Em cada evento, o Gateway atualiza o pedido e notifica o cliente via SSE.
-8. Estoque indisponível, pagamento recusado ou cancelamento pelo cliente → Gateway publica `pedido.excluido` → Estoque devolve a reserva e Pagamento cancela a cobrança.
+1. Ao abrir a loja, o frontend abre o WebSocket e assina `pedidoAtualizado(clienteId)`.
+2. Frontend → Mutation `criarPedido` → o Gateway valida o pedido (consultando o Estoque via GraphQL) e publica `pedido.criado`.
+3. **Estoque** reserva os itens no SQLite → `pedido.estoque_ok` (com `valor_total`) ou `estoque.indisponivel`.
+4. **Pagamento** consome `pedido.estoque_ok`, chama `POST /cobrancas` no Mock passando a sua `webhook_url`, recebe a `checkout_url` e publica `pagamento.link_gerado`.
+5. O Gateway entrega o pedido pela Subscription com `pagamentoUrl` e `podePagar: true`. O frontend leva para o checkout a aba aberta no "Finalizar pedido" (o botão "Pagar" também fica disponível).
+6. No Mock, o usuário clica em **Pagamento Aprovado/Recusado** → o Mock faz `POST /webhook/pagamento` → `pagamento.aprovado` ou `pagamento.recusado`.
+7. **Entrega** consome `pagamento.aprovado`, simula nota fiscal + despacho → `pedido.enviado`.
+8. Estoque indisponível, pagamento recusado ou `cancelarPedido` → Gateway publica `pedido.excluido` → Estoque devolve a reserva e Pagamento cancela a cobrança.
 
-## Endpoints REST
+## Fluxo de uma promoção
 
-### API Gateway (`http://localhost:5000`)
-
-| Método | Rota | O que faz | Resposta |
-| --- | --- | --- | --- |
-| GET | `/` | Ponto de entrada com os links da API (HATEOAS) | 200 |
-| GET | `/produtos?categoria=A` | Lista produtos disponíveis (consulta o MS Estoque via REST) | 200 / 503 |
-| POST | `/pedidos` | Cria pedido `{"cliente_id", "itens": [{"produto_id", "quantidade"}]}` | **201** + `Location` / 400 / 404 |
-| GET | `/pedidos?cliente_id=X` | Pedidos do cliente | 200 |
-| GET | `/pedidos/{id}` | Um pedido | 200 / 404 |
-| DELETE | `/pedidos/{id}` | Cancela (publica `pedido.excluido`) | **204** / 404 / 409 |
-| POST | `/interesses` | Registra interesse `{"email", "categorias": ["A","B"]}` | **202** / 400 |
-| DELETE | `/interesses/{email}` | Cancela interesse em todas as categorias | 202 |
-| DELETE | `/interesses/{email}/categorias/{cat}` | Cancela interesse em uma categoria | 202 |
-| GET | `/eventos?cliente_id=X` | Conexão **SSE** (`text/event-stream`) | stream |
-
-### MS Estoque (`:5001`)
-`GET /produtos` (filtros `?categoria=` e `?todos=true`), `GET /produtos/{id}`.
-
-### MS Pagamento (`:5002`)
-`POST /webhook/pagamento` com `{"cobranca_id", "pedido_id", "status": "APROVADO"|"RECUSADO"}`.
-
-### Mock de Pagamento (`:5003`)
-`POST /cobrancas` (201 + `checkout_url`), `GET /cobrancas/{id}`, `GET /checkout/{id}` (página com os botões).
+1. Frontend → Mutation `registrarInteresse(email, categorias)` → Gateway publica `interesse.promocao`, e o frontend assina `novaPromocao(email)`.
+2. **MS Promoções** consome `interesse.promocao` e grava a inscrição no SQLite.
+3. A cada `PROMOCAO_INTERVALO` segundos, o MS Promoções sorteia uma categoria com inscritos, escolhe um produto disponível (consultando o Estoque via GraphQL) e publica **`promocao.gerada`** com a promoção e a lista de e-mails inscritos naquela categoria (`destinatarios`).
+4. O Gateway consome `promocao.gerada` e entrega a promoção **só** nas Subscriptions `novaPromocao` desses e-mails. Quem não está inscrito na categoria não recebe.
 
 ## Eventos no RabbitMQ (exchange `eCommerce`, Direct)
 
@@ -129,74 +162,62 @@ Para voltar o estoque ao inicial, pare o MS Estoque e apague `estoque/estoque.db
 | `pagamento.aprovado` | Pagamento | Entrega, Principal |
 | `pagamento.recusado` | Pagamento | Principal |
 | `pedido.enviado` | Entrega | Principal |
+| **`promocao.gerada`** (novo) | Promoções | Principal |
 
 Toda mensagem vai no envelope `{"data": {...,"origin": "<serviço>"}, "Signature": "<RSA-SHA256 base64>"}`. Quem consome verifica a assinatura com a chave pública do serviço de origem (`shared/events.py`) e descarta a mensagem se ela for inválida.
 
-## RabbitMQ: o que veio do Trab1 e o que mudou
+## O que mudou do Trab2 para o Trab5
 
-A base de mensageria é a mesma do Trab1. O Trab2 acrescentou a camada web (REST, SSE, Webhook) **por cima** dela, sem trocar a comunicação entre os microsserviços.
-
-**O que continua igual**
-- O mesmo exchange **`eCommerce`** do tipo **Direct**, por onde passa todo o fluxo de pedidos.
-- As mesmas filas duráveis: `principal_queue`, `estoque_queue`, `pagamento_queue` e `entrega_queue`.
-- Os mesmos eventos do pedido: `pedido.criado`, `pedido.excluido`, `pedido.estoque_ok`, `estoque.indisponivel`, `pagamento.aprovado`, `pagamento.recusado` e `pedido.enviado`.
-- A mesma **assinatura digital RSA**: o envelope `{"data", "Signature"}`, as chaves geradas por `scripts/generate_keys.py` e a verificação em `shared/events.py`.
-- A mesma base em `shared/rabbit.py` (`connect`, `start_consumer`, `publish_signed_event`).
-
-**O que mudou**
-
-| Mudança | Por quê |
+| Antes (Trab2) | Agora (Trab5) |
 | --- | --- |
-| Saiu o exchange **`Promocoes`** (Topic) e os consumidores C1/C2 | No Trab2 as promoções chegam ao cliente **por e-mail** (API Resend), não por consumidores do RabbitMQ |
-| Novo evento **`interesse.promocao`** e nova fila `promocoes_queue` | O enunciado pede que o Gateway publique o interesse e que o MS Promoções consuma |
-| Novo evento **`pagamento.link_gerado`** | O Pagamento usa esse evento para avisar o Gateway da URL do checkout, que segue por SSE até o frontend |
-| O Pagamento passou a escutar `pedido.excluido` | Para cancelar a cobrança se o cliente cancelar o pedido antes de pagar (o webhook atrasado recebe 409) |
-| Nova função `publish_once` | As rotas REST (Flask) rodam em outras threads, e o canal do pika **não é thread-safe**. Por isso cada publicação feita por uma rota abre a própria conexão |
-| O consumidor captura exceções no tratamento | Um erro num evento não derruba mais a thread que consome a fila |
+| Vários endpoints REST no Gateway (`GET /produtos`, `POST /pedidos`, `DELETE /interesses/...`) | **Um único endpoint `/graphql`** com Queries e Mutations |
+| SSE avulso em `GET /eventos` (só pedidos) | **GraphQL Subscriptions** via WebSocket: `pedidoAtualizado` e `novaPromocao` |
+| Gateway em Flask | Gateway em **FastAPI + Strawberry** (assíncrono, para manter várias conexões WebSocket abertas) |
+| Gateway → Estoque por REST (`GET /produtos`) | Gateway → Estoque por **GraphQL** (Query `produtos`) |
+| Promoções enviava e-mail pela API Resend | Promoções publica **`promocao.gerada`** no RabbitMQ; o Gateway entrega pela Subscription |
+| Botões guiados por `_links` (HATEOAS) | Botões guiados pelos campos `podeCancelar` / `podePagar`, calculados no servidor |
+| Status HTTP indicavam o resultado (201, 404, 409...) | Em GraphQL a resposta costuma ser HTTP 200; os erros vêm no campo **`errors`** |
 
-**Restos do Trab1 no broker:** o exchange `Promocoes` e as filas `promocoes_c1_queue`/`promocoes_c2_queue` ainda podem existir no RabbitMQ, mas nada usa mais. Dá para apagar pelo painel de gerenciamento (http://localhost:15672), se o plugin estiver ativo.
+**Duas correções de robustez feitas neste trabalho** (os problemas já existiam no Trab2):
+- **Reconexão com o RabbitMQ** (`shared/rabbit.py`, `start_consumer`): se a conexão cair (broker reiniciado, rede, hibernação), o consumidor reconecta em 3 s. Antes, a thread morria em silêncio e o serviço parava de processar eventos. As mensagens publicadas nesse meio-tempo esperam na fila durável.
+- **Número do pedido persistido** (`principal/proximo_pedido.txt`): antes, ao reiniciar o Gateway, os pedidos voltavam a começar do #1 e colidiam com reservas antigas guardadas no Estoque, que então não dava baixa no produto.
 
 ## Roteiro para a defesa (conceitos da aula)
 
-**REST / métodos HTTP**
-- `GET` só consulta e não altera estado (`/produtos`, `/pedidos/{id}`). Os filtros vão na **query string** (`?categoria=A`, `?cliente_id=`).
-- `POST /pedidos` cria um recurso subordinado a `/pedidos`, e o servidor devolve a URL do novo recurso no cabeçalho `Location` (`/pedidos/1`). POST não é idempotente: dois POSTs criam dois pedidos.
-- `DELETE /pedidos/{id}` aponta o recurso na própria URL, sem corpo, e é **idempotente**: cancelar de novo um pedido já cancelado devolve 204 de novo, sem efeito extra.
-- O servidor não guarda sessão (stateless): cada requisição leva tudo o que precisa (`cliente_id`, itens).
+**GraphQL x REST**
+- **Endpoint único** (`/graphql`) em vez de um endpoint por recurso. A operação vai no corpo do POST: `{"query": "...", "variables": {...}}`.
+- **O cliente define os campos** da resposta. O frontend pede só o que vai mostrar, e o `test_flow.py` pede menos campos ainda, para o mesmo tipo `Pedido`. Isso evita *over-fetching* (receber dados demais).
+- Uma consulta pode trazer dados aninhados (`pedido { itens { nome } historico { status } }`) numa única requisição, evitando *under-fetching* (precisar de várias requisições).
+- **Schema** fortemente tipado (SDL) como contrato entre cliente e servidor. Ex.: `categorias: [Categoria!]!` é um *enum*: se o cliente mandar `"D"`, o GraphQL recusa antes de chegar ao código.
+- **Resolvers** são as funções que buscam cada campo: `Query.produtos` chama o Estoque, `Mutation.criarPedido` publica no RabbitMQ, e `Subscription.pedidoAtualizado` espera numa fila.
 
-**Códigos de status usados**
-- `200 OK` em consultas; `201 Created` ao criar pedido/cobrança; `204 No Content` ao cancelar pedido.
-- `202 Accepted` em `/interesses`: o Gateway aceitou o pedido, mas quem grava o interesse é o MS Promoções, de forma assíncrona via RabbitMQ.
-- `400 Bad Request` em payload inválido; `404 Not Found` para pedido/produto inexistente; `409 Conflict` ao cancelar um pedido já pago ou num webhook de cobrança cancelada; `503` quando o MS Estoque está fora.
+**Query, Mutation e Subscription**
+- **Query** = leitura (equivale ao GET). **Mutation** = escrita (POST/PUT/DELETE) e pode devolver o dado alterado na hora: `criarPedido` já devolve o pedido criado.
+- **Subscription** mantém a conexão aberta e o servidor envia dados quando acontece um evento. O cliente não precisa fazer polling.
 
-**HATEOAS**
-- `GET /` devolve só os links de entrada da API.
-- Cada pedido vem com `_links` que **dependem do estado**: `cancelar` só aparece enquanto o pedido pode ser cancelado, e `pagamento` só aparece quando está "Aguardando pagamento". O frontend desenha os botões **a partir desses links**, sem URLs fixas. Se a regra de negócio mudar, basta o servidor parar de mandar o link.
+**Como a Subscription funciona por dentro**
+- **Transporte WebSocket**, protocolo `graphql-transport-ws`. O frontend implementa o protocolo na classe `ClienteSubscriptions` (`frontend/app.js`): `connection_init` → `connection_ack` → `subscribe` (com a query) → várias mensagens `next` → `complete`.
+- No Gateway, cada Subscription aberta tem uma `asyncio.Queue`. A thread do RabbitMQ não pode mexer no event loop direto, então usa `loop.call_soon_threadsafe` para colocar o dado na fila, e o resolver (um *async generator*) faz `yield` para o cliente.
+- O Strawberry só aceita WebSocket da origem do frontend (`allowed_origins`). Isso é proteção contra *cross-site WebSocket hijacking*: o CORS não vale para WebSocket.
 
-**SSE (Server-Sent Events)**
-- O frontend abre `new EventSource("/eventos?cliente_id=...")`. É uma conexão HTTP que o servidor mantém aberta e por onde ele empurra mensagens `event: pedido / data: {...}`.
-- Comunicação **unidirecional** (servidor → cliente). Ao contrário do polling, o cliente não fica perguntando, e é mais simples que WebSocket, que é bidirecional. O navegador reconecta sozinho se a conexão cair.
-- No Gateway, cada conexão SSE tem uma `queue.Queue`. A thread que consome do RabbitMQ coloca o pedido atualizado nas filas do dono, e o generator do Flask entrega ao navegador. A cada 15 s vai um comentário `: keep-alive` para detectar abas fechadas.
+**Filtro das promoções**
+- O MS Promoções é quem sabe quem está inscrito em cada categoria, por isso manda em `promocao.gerada` a lista `destinatarios`. O Gateway só repassa para as Subscriptions `novaPromocao` desses e-mails.
 
-**Webhook**
-- Inversão da chamada: em vez de o MS Pagamento ficar consultando o provedor, ele informa uma URL (`webhook_url`) e **o provedor chama de volta** quando o usuário decide.
-- O webhook é tratado de forma idempotente (o mesmo status repetido só é confirmado), e o de uma cobrança cancelada é recusado com 409.
-
-**Mensageria (Trab1)**
-- O Gateway não chama Estoque/Pagamento/Entrega diretamente no fluxo do pedido: só publica e consome eventos, o que desacopla os serviços. A única chamada REST interna é a consulta de produtos ao Estoque, exigida pelo enunciado.
-- As rotas Flask publicam com `publish_once` (uma conexão por publicação), porque o canal do pika **não é thread-safe** e a thread consumidora já usa o seu.
+**Mensageria e segurança (Trab1/Trab2, sem mudança)**
+- O Gateway não chama Estoque, Pagamento ou Entrega no fluxo do pedido: só publica e consome eventos assinados com RSA.
+- A única chamada síncrona interna é a consulta de produtos ao Estoque, agora em GraphQL.
 
 ## Estrutura do projeto
 
 ```
-├── frontend/          # index.html, style.css, app.js (REST + SSE)
-├── principal/         # API Gateway (REST + SSE + RabbitMQ)
-├── estoque/           # REST + SQLite + RabbitMQ
+├── frontend/          # index.html, style.css, app.js (cliente GraphQL + Subscriptions)
+├── principal/         # API Gateway GraphQL (FastAPI + Strawberry) + RabbitMQ
+├── estoque/           # GraphQL (Flask + Strawberry) + SQLite + RabbitMQ
 ├── pagamento/         # Webhook + RabbitMQ + cliente do Mock
 ├── entrega/           # RabbitMQ
-├── promocoes/         # RabbitMQ + SQLite + Resend
-├── mock_pagamento/    # Provedor de pagamento simulado (externo)
-├── shared/            # crypto, events, rabbit, config, catalog
+├── promocoes/         # RabbitMQ + SQLite, publica promocao.gerada
+├── mock_pagamento/    # Provedor de pagamento simulado (externo, REST)
+├── shared/            # crypto, events, rabbit, config, catalog, estoque_client (GraphQL)
 ├── scripts/           # generate_keys.py, start_all.ps1, test_flow.py
 └── requirements.txt
 ```
