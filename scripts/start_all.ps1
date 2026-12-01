@@ -13,6 +13,25 @@ $processos = @(
     @{ Nome = "Frontend";        Cmd = "python -m http.server 8080 --directory frontend" }
 )
 
+# No Windows dois processos conseguem escutar na mesma porta sem erro, e o RabbitMQ divide
+# as mensagens entre as copias. Por isso, se algo ja estiver rodando, nao sobe nada.
+$portas = 5000, 5001, 5002, 5003, 8080
+$emUso = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { $portas -contains $_.LocalPort } |
+    Select-Object -ExpandProperty LocalPort -Unique | Sort-Object)
+
+# Entrega e Promocoes nao usam porta: procura os processos pelo nome do arquivo.
+$jaRodando = @(Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
+    Where-Object { $_.CommandLine -match '(estoque|pagamento|entrega|promocoes|mock_pagamento|principal)[/\\]main\.py|http\.server 8080' })
+
+if ($emUso.Count -gt 0 -or $jaRodando.Count -gt 0) {
+    Write-Host "O sistema (ou parte dele) ja esta rodando. Nada foi iniciado." -ForegroundColor Red
+    if ($emUso.Count -gt 0) { Write-Host "Portas em uso: $($emUso -join ', ')" -ForegroundColor Yellow }
+    foreach ($proc in $jaRodando) { Write-Host "  PID $($proc.ProcessId): $($proc.CommandLine)" -ForegroundColor Yellow }
+    Write-Host "Feche as janelas dos servicos (ou encerre esses processos) e rode o script de novo."
+    exit 1
+}
+
 foreach ($p in $processos) {
     Start-Process powershell -WorkingDirectory $raiz -ArgumentList "-NoExit", "-Command", "`$Host.UI.RawUI.WindowTitle = '$($p.Nome)'; $($p.Cmd)"
     Start-Sleep -Milliseconds 400
